@@ -426,6 +426,10 @@ async def status():
             "connected": jdownloader.device_id is not None,
             "device_id": jdownloader.device_id,
             "device_name": config.MYJD_DEVICE_NAME,
+            # The reason of the last failure - e.g. the answer of
+            # JDownloader on a dead session (`TYPE: TOKEN_INVALID`). Without
+            # it the status says "connected" while the session is long dead.
+            "last_error": jdownloader.last_error,
         },
         "heartbeat": jd_heartbeat.status,
         "queue": {

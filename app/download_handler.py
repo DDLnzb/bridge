@@ -6,6 +6,7 @@ Handles the download flow: fetch links from cloud, send to JDownloader.
 
 import asyncio
 import logging
+import re
 from urllib.parse import quote
 
 import httpx
@@ -23,6 +24,36 @@ from app.sabnzbd_api import (
 )
 
 logger = logging.getLogger("ddlnzb.bridge")
+
+#: Minimum length of a normalized name for the package match. Below that
+#: value a match says nothing - a package called "Movie" would match every
+#: release with "Movie" in the title.
+_MIN_MATCH_LENGTH = 8
+
+
+def _normalize_title(name: str) -> str:
+    """Reduce a name to its letters and digits, in lower case.
+
+    JDownloader drops the suffix of a release title in parentheses - `(DDL)`
+    for example - when it builds the name of a package. The suffix therefore
+    disappears here as well, so that the two names can be compared.
+    """
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def package_matches(expected: str, actual: str) -> bool:
+    """Does the package in JDownloader belong to the expected title?
+
+    The check runs in **both** directions. JDownloader sometimes takes over
+    the name of the release and sometimes builds it from the file names of
+    the links - and it truncates long names. The name in JDownloader is
+    therefore either contained in the expected name or the other way round.
+    """
+    left = _normalize_title(expected)
+    right = _normalize_title(actual)
+    if len(left) < _MIN_MATCH_LENGTH or len(right) < _MIN_MATCH_LENGTH:
+        return False
+    return left in right or right in left
 
 
 class DownloadHandler:
@@ -263,6 +294,29 @@ class DownloadHandler:
         )
         return None
 
+    async def _linkgrabber_state(self, package_name: str) -> str | None:
+        """State of the package in the linkgrabber of JDownloader.
+
+        `None` means: JDownloader does not know the package at all. A text
+        describes the state otherwise - e.g. "0 online, 7 offline".
+
+        The linkgrabber holds the links that JDownloader has collected but
+        has **not** moved into the download list. That is the state of a
+        download whose links are offline: the download never starts, and
+        without this query the only sign of it would be the timeout 30
+        minutes later.
+        """
+        try:
+            packages = await jdownloader.get_linkgrabber_packages()
+        except Exception as exc:
+            logger.warning("JDownloader linkgrabber error: %s", exc)
+            return None
+
+        for pkg in packages or []:
+            if package_matches(package_name, pkg.get("name", "")):
+                return f"{pkg.get('onlineCount')} online, {pkg.get('offlineCount')} offline"
+        return None
+
     async def _monitor_jdownloader(self, nzo_id: str, package_name: str):
         """Monitor JDownloader download progress."""
         max_duration = 30 * 60  # 30 minutes max
@@ -293,7 +347,7 @@ class DownloadHandler:
                 # The query succeeded: the state is now known.
                 matched = False
                 for pkg in packages or []:
-                    if package_name.lower() in pkg.get("name", "").lower():
+                    if package_matches(package_name, pkg.get("name", "")):
                         matched = True
                         # Calculate progress. JDownloader reports bytesTotal = 0
                         # as long as the total size of the package is not known -
@@ -324,6 +378,19 @@ class DownloadHandler:
                             return
 
                         break
+
+                if not matched:
+                    # JDownloader can collect the links without moving them
+                    # into the download list - the links are offline then.
+                    # The state is written into the message, so that the
+                    # reason is visible instead of a bare timeout.
+                    state = await self._linkgrabber_state(package_name)
+                    if state:
+                        update_progress(
+                            nzo_id,
+                            20,
+                            f"Collected in JDownloader, not started ({state})",
+                        )
 
                 await asyncio.sleep(active_interval if matched else idle_interval)
             except Exception as e:

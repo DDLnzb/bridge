@@ -6,6 +6,7 @@ My JDownloader API wrapper using the official myjdapi client.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from myjdapi import Myjdapi
@@ -13,6 +14,26 @@ from myjdapi import Myjdapi
 from app.config import config
 
 logger = logging.getLogger("ddlnzb.bridge.jdownloader")
+
+#: Markers of a **dead session** in the answer of the device API.
+#:
+#: The login of a my.jdownloader.org connection does not live forever: the
+#: session token of the connection dies after a while without a request. The
+#: device then answers with `TYPE: TOKEN_INVALID` - the credentials are still
+#: correct, only the session has to be renewed. myjdapi builds the answer of
+#: the device into the text of the exception, so the marker is searched there.
+SESSION_INVALID_MARKERS = ("TOKEN_INVALID", "INVALID_SESSION", "SESSION_EXPIRED")
+
+
+def is_session_error(exc: BaseException) -> bool:
+    """Is the error a dead session - and not e.g. a wrong password?
+
+    A wrong password answers `TYPE: AUTH_FAILED`, a dead session
+    `TYPE: TOKEN_INVALID`. Only the second one is repairable by a
+    reconnect; the first one would just fail again.
+    """
+    text = str(exc).upper()
+    return any(marker in text for marker in SESSION_INVALID_MARKERS)
 
 
 class MyJDownloaderAPI:
@@ -38,6 +59,53 @@ class MyJDownloaderAPI:
 
     async def _run(self, fn, *args, **kwargs):
         return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _ensure_device(self, force_reconnect: bool = False):
+        """The device of the configured name - connected on demand.
+
+        `force_reconnect` renews the session of the connection first. It is
+        the way out of a dead session: the credentials are still correct,
+        only the session token has expired.
+        """
+        if force_reconnect:
+            if not await self.reconfigure():
+                raise RuntimeError(self.last_error or "JDownloader reconnect failed")
+            return self._device
+
+        if not self._device:
+            device = await self.get_device()
+            if not device:
+                raise ValueError(f"Device '{self.device_name}' not found")
+        return self._device
+
+    async def _device_call(self, call: Callable[[Any], Any]):
+        """Run a call against the device - a dead session is repaired once.
+
+        The session of a my.jdownloader.org connection dies after a while
+        without a request. A bridge that stood idle for hours therefore
+        failed on the **first** download after the break: `add_links` died
+        with `TOKEN_INVALID`, the download was marked as failed and never
+        reached JDownloader (#1175).
+
+        `call` receives the device and is therefore always executed against
+        the **current** one - after a reconnect that is a new object.
+
+        A dead session is not a broken configuration: a reconnect restores
+        it, so the call is repeated **once**. A second failure is a real
+        error and is raised.
+        """
+        device = await self._ensure_device()
+        try:
+            return await self._run(call, device)
+        except Exception as exc:
+            if not is_session_error(exc):
+                raise
+            logger.warning(
+                "JDownloader session is not valid any more (%s) - reconnecting",
+                str(exc).splitlines()[0] if str(exc) else exc,
+            )
+            device = await self._ensure_device(force_reconnect=True)
+            return await self._run(call, device)
 
     async def connect(self) -> bool:
         """Connect to My JDownloader API."""
@@ -95,11 +163,6 @@ class MyJDownloaderAPI:
         auto_start: bool = True,
     ) -> dict[str, Any]:
         """Add links to JDownloader."""
-        if not self._device:
-            device = await self.get_device()
-            if not device:
-                raise ValueError(f"Device '{self.device_name}' not found")
-
         params = {
             "autostart": auto_start,
             "links": "\n".join(links),
@@ -111,35 +174,37 @@ class MyJDownloaderAPI:
             "overwritePackagizerRules": False,
         }
 
-        return await self._run(self._device.linkgrabber.add_links, [params])
+        return await self._device_call(lambda dev: dev.linkgrabber.add_links([params]))
 
     async def get_packages(self) -> list[dict[str, Any]]:
         """Get download packages."""
-        if not self._device:
-            await self.get_device()
-        return await self._run(self._device.downloads.query_packages)
+        return await self._device_call(lambda dev: dev.downloads.query_packages())
+
+    async def get_linkgrabber_packages(self) -> list[dict[str, Any]]:
+        """Get the packages of the linkgrabber.
+
+        Those are the links that JDownloader has collected but has **not**
+        moved into the download list - because the links are offline, for
+        example. The download handler uses them to tell "the download did
+        not start" apart from "the download runs".
+        """
+        return await self._device_call(lambda dev: dev.linkgrabber.query_packages())
 
     async def get_links(self, package_ids: list[int] | None = None) -> list[dict[str, Any]]:
         """Get download links."""
-        if not self._device:
-            await self.get_device()
         if package_ids:
             params = [{"packageUUIDs": package_ids}]
-            return await self._run(self._device.downloads.query_links, params)
-        return await self._run(self._device.downloads.query_links)
+            return await self._device_call(lambda dev: dev.downloads.query_links(params))
+        return await self._device_call(lambda dev: dev.downloads.query_links())
 
     async def start_downloads(self) -> bool:
         """Start all downloads."""
-        if not self._device:
-            await self.get_device()
-        await self._run(self._device.downloadcontroller.start_downloads)
+        await self._device_call(lambda dev: dev.downloadcontroller.start_downloads())
         return True
 
     async def stop_downloads(self) -> bool:
         """Stop all downloads."""
-        if not self._device:
-            await self.get_device()
-        await self._run(self._device.downloadcontroller.stop_downloads)
+        await self._device_call(lambda dev: dev.downloadcontroller.stop_downloads())
         return True
 
     async def disconnect(self) -> bool:

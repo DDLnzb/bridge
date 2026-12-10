@@ -338,7 +338,7 @@ this is exactly the value the *arr apps compute their times from.
 
 - Cloud calls: timeout 30s, 3 attempts, exponential backoff
 - JDownloader monitoring: 5s polling active / 300s idle, `max_duration = 30*60` (30 minutes)
-- Heartbeat: `HEARTBEAT_INTERVAL = 60`, `MAX_RECONNECT_ATTEMPTS = 3`, backoff `[5, 15, 30]`. Pings only when there are active downloads in the queue
+- Heartbeat: `HEARTBEAT_INTERVAL = 60`, `IDLE_HEARTBEAT_INTERVAL = 300` (without an active download), `MAX_RECONNECT_ATTEMPTS = 3`, backoff `[5, 15, 30]`. The ping runs in the idle case as well - the session of JDownloader dies otherwise unnoticed (#1175)
 
 ### Error handling in the download loop
 
@@ -417,6 +417,72 @@ Before that the state was only cleaned up in `_ping()`, and `_ping()` runs
 
 `jdownloader.reconfigure()` sets `last_error` itself in every failure branch;
 the web UI prefers that text over its generic hint.
+
+### The session of JDownloader dies - and the bridge repairs it (#1175)
+
+The session of a my.jdownloader.org connection is **not** permanent. The
+device API answers a call with an invalid session with `TYPE: TOKEN_INVALID`
+- the credentials are still correct, only the session has to be renewed.
+
+The bridge stood idle for hours in that case and the **first** download
+after the break died with that error: the links never reached JDownloader,
+the download was marked as failed, and the *arr app removed the entry from
+the history again. The operator saw nothing - neither in JDownloader nor in
+the bridge.
+
+Two mechanisms keep the session alive now:
+
+| Place | What it does |
+| --- | --- |
+| `jdownloader._device_call()` | A call against the device that fails with `TOKEN_INVALID` is repeated **once** after a reconnect. `is_session_error()` tells a dead session (`TOKEN_INVALID`) from a wrong password (`AUTH_FAILED`) - the second one is not repairable and is raised at once. |
+| `heartbeat._heartbeat_loop()` | The ping runs **also without an active download** (`IDLE_HEARTBEAT_INTERVAL`, 300 s instead of 60 s). The ping used to be skipped in the idle case - and the dead session was noticed only when a download came in. |
+
+⚠️ **The retry runs against the device of the **new** session.** The call is
+therefore handed to the device as a callable and not as a bound method: the
+device object of the dead session belongs to that session and would fail
+with the same error.
+
+⚠️ **A wrong password is not a dead session.** `AUTH_FAILED` is raised
+without a reconnect - a reconnect with wrong credentials only wastes a
+login.
+
+`/status` and the web UI show `jdownloader.last_error`. Without it the
+status said "connected" while the session was long dead - the connection
+was there, the session was not.
+
+### The name of the package in JDownloader may differ from the title (#1177)
+
+JDownloader builds the name of a package from the file names of its links
+and takes over the name of the release only sometimes; it also truncates
+long names. The title of a release carries a suffix in parentheses - `(DDL)`
+for example - that JDownloader drops when it groups the links.
+
+`download_handler.package_matches()` therefore normalizes both names
+(letters and digits only, lower case) and compares them **in both
+directions**. A one-sided substring check missed the package: the download
+ran, but the bridge did not see it and ended the job in a timeout after 30
+minutes.
+
+### The linkgrabber says why a download did not start (#1177)
+
+JDownloader collects the links first and moves them into the download list
+later. If the links are offline, they stay in the linkgrabber - and the
+download never starts. `jdownloader.get_linkgrabber_packages()` reads that
+state; the monitoring writes it into the message of the queue entry
+("Collected in JDownloader, not started (0 online, 7 offline)") instead of
+leaving only the timeout 30 minutes later.
+
+### The dashboard shows the queue and the history (#1176)
+
+The web UI showed **only counters** until now - the titles of the downloads
+were not visible at all, and the *arr client was the only place with the
+names. The dashboard has the queue and the history as a list with the title,
+the status and the reason of a failure.
+
+The reason of JDownloader on a dead session is a multi-line block (the type
+of the error, the URL of the request, the payload of the request).
+`webui._short_message()` reduces it to the type of the error - the rest is
+noise on a dashboard.
 
 ### One decoder, two callers (#729)
 
@@ -497,6 +563,10 @@ Covered by `tests/`:
 | `test_webui_key_comparison.py` | The web UI has no own copy of the comparison: login, setup, session cookie and the writing routes reject a non-ASCII value with a 401 instead of a 500 (#1087) |
 | `test_queue_restore.py` | The restore sets every entry with an active status back to "Queued" — the download handler takes the interrupted job up again; the entry stays complete (#1088) |
 | `test_state_atomic_write.py` | The state file is written via `.tmp` + `replace()`: a failed write leaves the previous state intact, no temporary file stays behind (#1089) |
+| `test_jdownloader_session.py` | A dead session (`TOKEN_INVALID`) is repaired: the call is repeated once after a reconnect and runs against the **new** device; a wrong password (`AUTH_FAILED`) is not repeated (#1175) |
+| `test_heartbeat_keepalive.py` | The ping runs also without an active download - with the longer idle interval (#1175) |
+| `test_package_match.py` | The name of the package in JDownloader may differ from the title: the match runs in both directions and ignores a name that says nothing (#1177) |
+| `test_webui_downloads.py` | The dashboard shows the queue and the history with their titles; the reason of a failure is reduced to the type of the error (#1176) |
 | `test_queue_persistence.py` | The queue persistence writes a file with the field names of the dataclass, for both item forms; the restore gets the fields back; the file is written at every change (#1048) |
 | `test_state_location.py` | The state file lies under `DDLNZB_DATA_DIR` and the path is absolute (#1049) |
 | `test_history_timestamp.py` | The history timestamp is the real Unix timestamp in every timezone of the container; a naive value is read as UTC (#1051) |
@@ -504,7 +574,9 @@ Covered by `tests/`:
 
 `test_monitor_intervals.py` fills `app.sabnzbd_api.download_queue` **directly** and replaces neither `asyncio.sleep` nor the time source of the handler permanently — see the `fresh_import()` warning in the parent doc. The 30-minute deadline is set via a context manager that replaces `asyncio.get_event_loop()` only during the handler call: a dummy on `loop.time` alone is not enough, because the event loop calls `self.time()` itself and the count would be off by one iteration.
 
-Still **without** tests: JDownloader connection, the heartbeat loop itself.
+Still **without** tests: the JDownloader connection against the real
+service. The heartbeat loop itself has a test since #1175 — the loop is
+staged with a replaced `asyncio.sleep`, the ping is a stub.
 
 ## Child DOX Index
 

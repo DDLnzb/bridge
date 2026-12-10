@@ -80,6 +80,14 @@ _ICONS = {
         'stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
         '<path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'
     ),
+    "list": (
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/>'
+        '<line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/>'
+        '<line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>'
+        "</svg>"
+    ),
 }
 
 
@@ -125,6 +133,42 @@ def _nav_link(target: str, label: str, icon_name: str) -> str:
     return f'<a class="nav-link" href="#{target}">{icon(icon_name)}<span>{escape(label)}</span></a>'
 
 
+def _status_kind(status: str) -> str:
+    """Badge color for a status of the SABnzbd vocabulary."""
+    if status == "Completed":
+        return "ok"
+    if status == "Failed":
+        return "err"
+    if status == "Queued":
+        return "info"
+    return "warn"
+
+
+def _download_list(rows: list[dict], *, empty: str) -> str:
+    """The queue or the history as a list of entries.
+
+    The titles are the point of this list: the dashboard showed only
+    counters until now, so an operator could not see which download runs
+    or which one failed - the *arr apps were the only place with the
+    names (#1176).
+    """
+    if not rows:
+        return f'<p class="hint">{escape(empty)}</p>'
+
+    items = []
+    for row in rows:
+        detail = row.get("message") or ""
+        items.append(
+            '<li class="dl-item">'
+            f'<span class="dl-title">{escape(row["title"])}</span>'
+            f"{badge(row['status'], _status_kind(row['status']))}"
+            f'<span class="dl-meta">{escape(row["category"])}</span>'
+            + (f'<span class="dl-detail">{escape(detail)}</span>' if detail else "")
+            + "</li>"
+        )
+    return f'<ul class="dl-list">{"".join(items)}</ul>'
+
+
 def layout(title: str, content: str, *, with_nav: bool = True) -> str:
     """Basic frame of a page."""
     nav = ""
@@ -143,7 +187,8 @@ def layout(title: str, content: str, *, with_nav: bool = True) -> str:
         {_nav_link("uebersicht", "Overview", "gauge")}
         {_nav_link("api", "DDLnzb API", "api")}
         {_nav_link("jdownloader", "JDownloader", "download")}
-        {_nav_link("downloads", "Downloads", "sliders")}
+        {_nav_link("downloads", "Downloads", "list")}
+        {_nav_link("paths", "Paths", "sliders")}
         {_nav_link("system", "System", "server")}
       </nav>
       <div class="sidebar-foot">
@@ -342,6 +387,15 @@ def dashboard_page(view: dict) -> str:
         else badge("not writable", "err")
     )
 
+    queue_html = _download_list(
+        view.get("queue_rows", []),
+        empty="No download in the queue.",
+    )
+    history_html = _download_list(
+        view.get("history_rows", []),
+        empty="No download in the history yet.",
+    )
+
     content = f"""
 <header class="page-head">
   <div>
@@ -358,6 +412,23 @@ def dashboard_page(view: dict) -> str:
 {flash}
 
 <div class="kpis">{kpis}</div>
+
+<section class="card" id="downloads">
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">{icon("list")}Downloads</h2>
+      <p class="card-desc">The queue and the history of the bridge. The *arr apps read the
+        same data through the SABnzbd API.</p>
+    </div>
+    {badge(f"{view['queue_total']} in the queue", "info" if view["queue_total"] else "")}
+  </div>
+  <div class="card-body">
+    <h3 class="dl-heading">Queue</h3>
+    {queue_html}
+    <h3 class="dl-heading">History</h3>
+    {history_html}
+  </div>
+</section>
 
 <form method="post" action="/ui/settings" id="settings-form">
   <section class="card" id="api">
@@ -447,7 +518,7 @@ def dashboard_page(view: dict) -> str:
     </div>
   </section>
 
-  <section class="card" id="downloads">
+  <section class="card" id="paths">
     <div class="card-head">
       <div>
         <h2 class="card-title">{icon("sliders")}Downloads &amp; paths</h2>

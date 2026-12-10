@@ -262,6 +262,36 @@ the heartbeat. A counter that the manual reconnect pushes over
 `MAX_RECONNECT_ATTEMPTS` would stop the automatic reconnect for good
 ("manual intervention required").
 
+### The session of JDownloader dies — and the bridge repairs it (#1175)
+
+The session of a my.jdownloader.org connection is not permanent. The device
+API answers with `TYPE: TOKEN_INVALID` when it is gone; the credentials are
+still correct, only the session has to be renewed.
+
+The bridge stood idle for hours in that case and the **first** download after
+the break died with that error: the links never reached JDownloader, the
+download was marked as failed, and the *arr app removed the entry from the
+history again. The operator saw nothing — neither in JDownloader nor in the
+bridge.
+
+Two mechanisms prevent that now (details in [`app/AGENTS.md`](app/AGENTS.md)):
+
+- A device call that fails with `TOKEN_INVALID` is **repeated once** after a
+  reconnect.
+- The heartbeat pings **also without an active download** (every 300 s
+  instead of 60 s). The dead session is thereby noticed before a download
+  comes in.
+
+⚠️ **The web UI showed only counters until now.** The queue and the history
+were not visible at all — the *arr client was the only place with the titles.
+Both lists are on the dashboard since #1176.
+
+⚠️ **The links of some hosters stay in the JDownloader linkgrabber.** The
+hosters answer with a page instead of the file (a redirect via JavaScript);
+JDownloader marks such links as offline and does not start the download. The
+package then lives in the linkgrabber and not in the download list — the
+bridge writes that state into the message of the queue entry.
+
 ### Image architectures
 
 The image is **multi-architecture**: its tag (`:latest` or a commit tag like
@@ -359,8 +389,8 @@ poetry run python -m pytest tests/ -v
 
 ⚠️ `tests/test_smoke.py` is a placeholder (`assert True`). The bridge tests
 **run locally** — the CI job `tests` was removed on 12.11.2026, so the `bridge`
-arm of the `lint` job now only runs `ruff`. The suite has 23 test files with
-177 test cases (as of 22.11.2026). Covered are auth, API
+arm of the `lint` job now only runs `ruff`. The suite has 27 test files with
+210 test cases (as of 10.12.2026). Covered are auth, API
 dispatch, cloud links, queue transitions, state restore, the poll intervals of
 `_monitor_jdownloader` (with a stubbed JDownloader, not against a real
 connection), the payload format (`tests/test_payload.py`: JSON v2, legacy
@@ -369,6 +399,13 @@ format, UUID check of the release ID — see „Payload format") and the web UI
 saving the configuration, reset, protection of secrets) plus the SABnzbd
 compatibility (`tests/test_sabnzbd_compat.py`: `value`/`name=delete`, size as
 numbers, status vocabulary).
+
+Four files came with #1175, #1176 and #1177 (the dead JDownloader session): `test_jdownloader_session.py`
+(a call that fails with `TOKEN_INVALID` is repeated once after a reconnect),
+`test_heartbeat_keepalive.py` (the ping runs also without an active download),
+`test_package_match.py` (the name of the package in JDownloader may differ
+from the title) and `test_webui_downloads.py` (the dashboard shows the queue
+and the history with their titles).
 
 Two files came with the security review of 24.10.2026: `test_settings_startup.py`
 (the settings file is applied when the process starts — the key is effective
