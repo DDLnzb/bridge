@@ -17,6 +17,15 @@ logger = logging.getLogger("ddlnzb.bridge.heartbeat")
 # Heartbeat interval in seconds (only when downloads active)
 HEARTBEAT_INTERVAL = 60
 
+#: Interval of the ping **without** an active download.
+#:
+#: The session of the my.jdownloader.org connection dies after a while
+#: without a request. A bridge that stood idle for hours failed on the
+#: first download after such a break with `TOKEN_INVALID` - the download
+#: never reached JDownloader (#1175). The idle ping keeps the session
+#: alive; it is less frequent because it only maintains the connection.
+IDLE_HEARTBEAT_INTERVAL = 300
+
 # Reconnect settings
 MAX_RECONNECT_ATTEMPTS = 3
 RECONNECT_BACKOFF = [5, 15, 30]  # seconds
@@ -107,14 +116,15 @@ class JDownloaderHeartbeat:
         """Main heartbeat loop."""
         while self.running:
             try:
-                await asyncio.sleep(HEARTBEAT_INTERVAL)
+                active = self._has_active_downloads()
+                # The idle interval is longer: the ping without a download
+                # only keeps the session alive.
+                await asyncio.sleep(HEARTBEAT_INTERVAL if active else IDLE_HEARTBEAT_INTERVAL)
 
-                # Only ping if there are active downloads
-                if not self._has_active_downloads():
-                    logger.debug("No active downloads, skipping heartbeat")
-                    continue
-
-                # Perform heartbeat check
+                # The ping runs **also without an active download**. It used
+                # to be skipped - and the session of the connection died
+                # unnoticed in the idle case. The first download after such a
+                # break then failed with `TOKEN_INVALID` (#1175).
                 success = await self._ping()
                 if success:
                     self.mark_connected()

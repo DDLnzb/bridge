@@ -48,7 +48,7 @@ from app.api_key import key_matches
 from app.config import config
 from app.heartbeat import jd_heartbeat
 from app.jdownloader import jdownloader
-from app.sabnzbd_api import download_queue
+from app.sabnzbd_api import download_history, download_queue
 from app.webui_templates import dashboard_page, login_page, setup_page
 
 logger = logging.getLogger("ddlnzb.bridge.webui")
@@ -170,6 +170,24 @@ def _test_badge(kind: str) -> tuple[str, str]:
     return "not reachable", "err"
 
 
+def _short_message(text: str, limit: int = 160) -> str:
+    """A one-line summary of a message for the dashboard.
+
+    The answer of JDownloader on a dead session is a multi-line block: the
+    type of the error, the URL of the request and the payload of the
+    request. Only the type says something to the reader - the rest is
+    noise on a dashboard.
+    """
+    if not text:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("TYPE:"):
+            return stripped
+    first = text.strip().splitlines()[0] if text.strip() else ""
+    return first[:limit]
+
+
 def _view(request: Request) -> dict[str, Any]:
     """Data basis for the main page."""
     stored = settings_store.load()
@@ -185,6 +203,29 @@ def _view(request: Request) -> dict[str, Any]:
     mapping = config.CATEGORY_MAPPING or {}
     categories = ", ".join(f"{key} → {value}" for key, value in list(mapping.items())[:3])
 
+    # The queue and the history with their **titles**. The *arr apps read
+    # them via the SABnzbd API; without them the dashboard shows only
+    # counters, and the operator cannot see which download runs or which
+    # one failed (#1176).
+    queue_rows = [
+        {
+            "title": item.filename,
+            "status": item.status,
+            "category": item.category,
+            "message": _short_message(item.message),
+        }
+        for item in download_queue.values()
+    ]
+    history_rows = [
+        {
+            "title": item.name,
+            "status": item.status,
+            "category": item.category,
+            "message": _short_message(item.message),
+        }
+        for item in list(download_history.values())[-20:]
+    ]
+
     return {
         "flash": request.query_params.get("flash"),
         "api_url": config.DDLNZB_API_URL,
@@ -199,6 +240,7 @@ def _view(request: Request) -> dict[str, Any]:
         "jd_connected": jd_connected,
         "jd_label": jd_label,
         "jd_kind": jd_kind,
+        "jd_error": jdownloader.last_error or "",
         "jd_app_key": config.MYJD_APP_KEY,
         "download_dir": config.DOWNLOAD_DIR,
         "extract_archives": config.EXTRACT_ARCHIVES,
@@ -207,6 +249,8 @@ def _view(request: Request) -> dict[str, Any]:
         "queue_total": len(download_queue),
         "queue_queued": queued,
         "queue_downloading": downloading,
+        "queue_rows": queue_rows,
+        "history_rows": history_rows,
         "config_source": "settings file" if stored else "environment",
         "settings_path": str(settings_store.settings_path()),
         "storage_writable": settings_store.storage_writable(),
