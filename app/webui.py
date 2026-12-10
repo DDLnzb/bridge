@@ -23,7 +23,8 @@ SABnzbd API of the *arr apps and to this UI.
 - Session cookie: `HttpOnly`, `SameSite=Strict`, `Path=/ui`. `SameSite=Strict`
   is at the same time the CSRF protection - a foreign origin cannot send the
   cookie along.
-- The key comparison runs through `secrets.compare_digest`, never with `==`.
+- The comparison of the secrets runs through `app/api_key.py` - over bytes
+  and in constant time, never with `==`.
 - Secrets are never mirrored back into the UI: a set password appears as a
   placeholder, not as a value.
 """
@@ -43,6 +44,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import settings as settings_store
+from app.api_key import key_matches
 from app.config import config
 from app.heartbeat import jd_heartbeat
 from app.jdownloader import jdownloader
@@ -100,7 +102,7 @@ def _session_valid(request: Request) -> bool:
     cookie = request.cookies.get(SESSION_COOKIE)
     if not cookie:
         return False
-    return secrets.compare_digest(cookie, _session_token(api_key))
+    return key_matches(cookie, _session_token(api_key))
 
 
 def _presented_key(request: Request) -> str:
@@ -123,7 +125,7 @@ async def require_ui_auth(request: Request) -> None:
         return
 
     presented = _presented_key(request)
-    if presented and secrets.compare_digest(presented, api_key):
+    if key_matches(presented, api_key):
         return
 
     raise HTTPException(status_code=401, detail="Invalid API key")
@@ -240,7 +242,7 @@ async def login(request: Request):
     if not expected:
         return RedirectResponse("/ui", status_code=303)
 
-    if not secrets.compare_digest(presented, expected):
+    if not key_matches(presented, expected):
         return HTMLResponse(login_page("Invalid API key."), status_code=401)
 
     response = RedirectResponse("/ui", status_code=303)
@@ -269,7 +271,7 @@ async def setup(request: Request):
     presented = str(form.get("setup_token") or "")
     expected = setup_token()
 
-    if not presented or not secrets.compare_digest(presented, expected):
+    if not key_matches(presented, expected):
         return HTMLResponse(setup_page("Invalid setup token."), status_code=401)
 
     api_key = str(form.get("api_key") or "").strip()

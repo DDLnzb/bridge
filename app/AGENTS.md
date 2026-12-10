@@ -56,7 +56,9 @@ Three properties that must not get lost in changes:
 - **`secrets.compare_digest`, not `==`.** Constant-time comparison. As of 2026-10-19 that was only true for `main.py`; the dispatch in `sabnzbd_api.py` compared with `!=` (#478).
 - **The comparison runs over bytes.** `secrets.compare_digest` raises a `TypeError` when it compares two `str` arguments and one of them contains a non-ASCII character. The key arrives as an unauthenticated query parameter, so `?apikey=<non-ascii>` produced an HTTP 500 instead of a 401 (#1050).
 
-  ⚠️ **The comparison lives in `app/api_key.py` — `key_matches()` — and nowhere else.** Two copies of the comparison are the trap from #405: they drift apart, and the one that drifts compares the key in a way that can be timed or that crashes. Both call sites import it from that module.
+  ⚠️ **The comparison lives in `app/api_key.py` — `key_matches()` — and nowhere else.** Two copies of the comparison are the trap from #405: they drift apart, and the one that drifts compares the key in a way that can be timed or that crashes. Every call site imports it from that module: the dispatch (`sabnzbd_api.py`), the dependency of the app (`main.py`) and the **web UI** (`webui.py`).
+
+  ⚠️ **The web UI had four own copies of the comparison** — the login, the setup, the session check and the access protection of the writing routes. All of them compared two `str` arguments, so a value with a non-ASCII character raised a `TypeError` and the request ended as an HTTP 500 instead of a 401 (#1087). `webui.py` imports `key_matches()` now; `tests/test_webui_key_comparison.py` pins that the file carries no own copy anymore.
 
   ⚠️ **Behavior tests do not distinguish this.** Both comparisons deliver the same answer, the difference lies only in the runtime. `tests/test_api_dispatch_auth.py` therefore observes the *call* of `compare_digest` via a dummy — confirmed with a mutation test that the remaining tests stay green on a return to `!=`. Anyone switching the check must maintain the spy, otherwise the protection is ineffective.
 
@@ -138,6 +140,8 @@ with the next restart of the container, without any notice.
 
 **The auth of the UI is its own path** and not `require_bridge_key`: session cookie (`HttpOnly`, `SameSite=Strict`, `Path=/ui`) with an HMAC derivation of the key, alternatively the key directly in the header. The cookie does **not** contain the key, only `HMAC(key, "ddlnzb-bridge-ui-session-v1")`.
 
+**The comparison of the session cookie, the setup token and the key runs through `key_matches()`** from `app/api_key.py` — the same function as everywhere else, and over bytes. The UI had four own copies of the comparison with two `str` arguments; a value with a non-ASCII character raised a `TypeError` and the request ended as an HTTP 500 instead of a 401 (#1087).
+
 Why its own path: `require_bridge_key` only knows header and query parameter. A browser cannot set a header without JavaScript — the login would have ended up in the address bar via the SABnzbd query parameter variant and the key would be in the history. The cookie avoids that.
 
 **`SameSite=Strict` is the CSRF protection.** There is no CSRF token: a foreign origin cannot send the cookie along, so a cross-site POST arrives without a session and is rejected with 401.
@@ -156,7 +160,7 @@ Why its own path: `require_bridge_key` only knows header and query parameter. A 
 
 `_move_to_history()` in `sabnzbd_api.py` is the **only** way on which an entry moves from `download_queue` to `download_history`. `complete_download()`, `fail_download()` and `mark_manual_download()` are thin wrappers around it.
 
-⚠️ **`queue_item_from_dict()` and `history_item_from_dict()` are the only deserializers.** They turn a stored record back into an entry — with the timezone of a naive timestamp restored as UTC and the size of an older text form converted. The restore of the queue file in `app/main.py` uses `queue_item_from_dict()` as well: a second deserializer would read a different set of fields and lose the release ID and the size.
+⚠️ **`queue_item_from_dict()` and `history_item_from_dict()` are the only deserializers.** They turn a stored record back into an entry — with the timezone of a naive timestamp restored as UTC and the size of an older text form converted. The restore of the queue file in `app/main.py::restore_persisted_queue()` uses `queue_item_from_dict()` as well: a second deserializer would read a different set of fields and lose the release ID and the size.
 
 Two properties are deliberately in it:
 
@@ -248,8 +252,16 @@ Two mechanisms write the state of the bridge, and **both** write into
 
 | Mechanism | File | Content |
 | --- | --- | --- |
-| `sabnzbd_api._persist_state()` | `<DATA_DIR>/state.json` | queue **and** history |
+| `sabnzbd_api._persist_state()` | `<DATA_DIR>/state.json` | queue **and** history, atomic write via `.tmp` + `replace()` |
 | `persistence.QueuePersistence` | `<DATA_DIR>/queue.json` | queue only, atomic write via `.tmp` + `replace()` |
+
+⚠️ **The state file is written atomically.** The content goes into a temporary
+file (`<DATA_DIR>/state.tmp`), which then replaces the state file in one step
+(`os.replace`). A plain `write_text()` truncates the file **before** it writes:
+a crash, a full disk or a killed process in that moment left a truncated JSON
+file behind — `_load_state()` then found unreadable JSON, logged a warning and
+started with an **empty** queue, and the jobs were gone without a trace
+(#1089). The queue file and the settings file use the same pattern.
 
 ⚠️ **Both are written at the same moment.** `_persist_state()` writes the
 state file **and** the queue file, and it runs on every change of the queue
@@ -286,6 +298,20 @@ release ID the restored entry is a hollow shell: the download handler needs
 it to resolve the links, and the *arr apps read the size from the queue.
 The restore builds the item with `queue_item_from_dict()` — the same
 deserializer the state file uses.
+
+⚠️ **The restore sets every active entry back to "Queued".**
+`sabnzbd_api._load_state()` runs at the **import** of the module and has
+therefore already put the persisted entries into `download_queue` before the
+lifespan of the app starts. The restore in `app/main.py::restore_persisted_queue()`
+must therefore not work with "the jobs that are **not** in the queue yet" —
+that condition was always false for every entry of the state file, and an
+entry persisted with the status "Downloading" kept that status. The download
+handler only takes entries with the status "Queued", so such an entry hung in
+the queue forever (#1088). Every entry with an active status ("Queued" or
+"Downloading") goes back to "Queued" — the download of a job that the restart
+interrupted is retried — and the entry stays **complete**: the release ID,
+the byte counts, the links and the payload are kept. The jobs of the queue
+file that are not in the queue yet are added as complete items.
 
 ### Timestamps are aware UTC
 
@@ -468,6 +494,9 @@ Covered by `tests/`:
 | `test_settings_writable.py` | A data directory that cannot be written: `save()` reports it as `SettingsNotWritableError`, `storage_writable()` probes it, the setup route answers with a readable message instead of a traceback, the dashboard shows the state |
 | `test_jdownloader_reconfigure.py` | `reconfigure()` names the current reason in every failure branch: missing credentials, failed login, missing device |
 | `test_api_key_comparison.py` | The key comparison runs over **bytes** — a key with a non-ASCII character is rejected with a 401 instead of crashing the request with a 500 (#1050) |
+| `test_webui_key_comparison.py` | The web UI has no own copy of the comparison: login, setup, session cookie and the writing routes reject a non-ASCII value with a 401 instead of a 500 (#1087) |
+| `test_queue_restore.py` | The restore sets every entry with an active status back to "Queued" — the download handler takes the interrupted job up again; the entry stays complete (#1088) |
+| `test_state_atomic_write.py` | The state file is written via `.tmp` + `replace()`: a failed write leaves the previous state intact, no temporary file stays behind (#1089) |
 | `test_queue_persistence.py` | The queue persistence writes a file with the field names of the dataclass, for both item forms; the restore gets the fields back; the file is written at every change (#1048) |
 | `test_state_location.py` | The state file lies under `DDLNZB_DATA_DIR` and the path is absolute (#1049) |
 | `test_history_timestamp.py` | The history timestamp is the real Unix timestamp in every timezone of the container; a naive value is read as UTC (#1051) |
