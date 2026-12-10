@@ -8,6 +8,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import uvicorn
@@ -30,7 +31,13 @@ from app.metrics import (
     metrics_payload,
 )
 from app.persistence import queue_persistence
-from app.sabnzbd_api import download_queue, queue_item_from_dict
+from app.sabnzbd_api import (
+    SAB_STATUS_DOWNLOADING,
+    SAB_STATUS_QUEUED,
+    QueueItem,
+    download_queue,
+    queue_item_from_dict,
+)
 from app.sabnzbd_api import router as sabnzbd_router
 from app.webui import router as webui_router
 
@@ -40,6 +47,106 @@ logging.basicConfig(
 )
 if config.LOG_LEVEL.upper() == "DEBUG":
     logging.getLogger("uvicorn.access").setLevel(logging.DEBUG)
+
+
+#: The statuses of a queue entry that the download handler still has to
+#: process. `app/download_handler.py` only takes entries with the status
+#: "Queued" - an entry with the status "Downloading" that survived a restart
+#: hangs in the queue forever (#1088).
+ACTIVE_QUEUE_STATUS = (SAB_STATUS_QUEUED, SAB_STATUS_DOWNLOADING)
+
+
+def _queue_item_from_job(nzo_id: str, job: dict[str, Any]) -> QueueItem:
+    """Build a **complete** queue item from a job of the queue file.
+
+    The fields the persistence writes - without them the restored entry is a
+    hollow shell: the download handler needs the payload to resolve the
+    release, and the *arr apps read the size.
+    """
+    return queue_item_from_dict(
+        {
+            "nzo_id": nzo_id,
+            "filename": job.get("filename", ""),
+            "category": job.get("category", ""),
+            "payload": job.get("payload") or None,
+            "release_id": job.get("release_id") or None,
+            "size_bytes": job.get("size_bytes", 0),
+            "sizeleft_bytes": job.get("sizeleft_bytes", 0),
+            "links": job.get("links", []),
+        }
+    )
+
+
+def _complete_item_fields(item: QueueItem, job: dict[str, Any]) -> None:
+    """Complete the fields of a restored entry from the job of the queue file.
+
+    The state file of an older bridge version did not carry every field; the
+    queue file does - both are written at the same time (`_persist_state`).
+    Only **missing** fields are taken over: what the state file has is the
+    newer state of the entry.
+    """
+    if not item.payload and job.get("payload"):
+        item.payload = job["payload"]
+    if not item.release_id and job.get("release_id"):
+        item.release_id = job["release_id"]
+    if not item.links and job.get("links"):
+        item.links = list(job["links"])
+    if not item.size_bytes and job.get("size_bytes"):
+        item.size_bytes = job["size_bytes"]
+    if not item.sizeleft_bytes and job.get("sizeleft_bytes"):
+        item.sizeleft_bytes = job["sizeleft_bytes"]
+    if not item.filename and job.get("filename"):
+        item.filename = job["filename"]
+    if not item.category and job.get("category"):
+        item.category = job["category"]
+
+
+def restore_persisted_queue(queue: dict[str, Any], saved_jobs: list[dict[str, Any]]) -> int:
+    """Restore the persisted queue after a restart.
+
+    Two sources fill the queue at the start:
+
+    - the **state file** (`sabnzbd_api._load_state()`) - it runs at the import
+      of `app.sabnzbd_api` and has therefore already put its entries into
+      `queue` before the lifespan starts.
+    - the **queue file** (`persistence.QueuePersistence`) - its jobs are read
+      here.
+
+    The old inline block only took the jobs that were **not** yet in the queue
+    (`if nzo_id and nzo_id not in download_queue`). Because the state file has
+    already filled the queue, that condition was false for every job of the
+    state file - and an entry persisted with the status "Downloading" kept
+    that status. The download handler only takes entries with the status
+    "Queued", so such an entry hung in the queue forever (#1088).
+
+    The restore therefore does two things:
+
+    1. Every entry of the queue with an **active** status ("Queued" or
+       "Downloading") is set back to "Queued" - the download of a job that
+       the restart interrupted is retried. The entry stays **complete**: the
+       release ID, the byte counts, the links and the payload are kept.
+    2. Every job of the queue file that is not in the queue yet is added - as
+       a complete item (see `_queue_item_from_job`).
+
+    Returns the number of entries that are ready for the download handler.
+    """
+    jobs = {job.get("id"): job for job in saved_jobs if job.get("id")}
+
+    # 1. The entries that the state file has restored.
+    for nzo_id, item in list(queue.items()):
+        if getattr(item, "status", "") not in ACTIVE_QUEUE_STATUS:
+            continue
+        job = jobs.get(nzo_id)
+        if job:
+            _complete_item_fields(item, job)
+        item.status = SAB_STATUS_QUEUED
+
+    # 2. The jobs of the queue file that are not in the queue yet.
+    for nzo_id, job in jobs.items():
+        if nzo_id not in queue:
+            queue[nzo_id] = _queue_item_from_job(nzo_id, job)
+
+    return sum(1 for item in queue.values() if getattr(item, "status", "") == SAB_STATUS_QUEUED)
 
 
 @asynccontextmanager
@@ -106,31 +213,8 @@ async def lifespan(app: FastAPI):
     # Load persisted queue
     try:
         saved_jobs = queue_persistence.load()
-        if saved_jobs:
-            for job in saved_jobs:
-                if job.get("status") in ("Queued", "Downloading"):
-                    nzo_id = job.get("id")
-                    if nzo_id and nzo_id not in download_queue:
-                        item = queue_item_from_dict(
-                            {
-                                "nzo_id": nzo_id,
-                                "filename": job.get("filename", ""),
-                                "category": job.get("category", ""),
-                                "payload": job.get("payload", ""),
-                                # The fields the persistence writes - without
-                                # them the restored entry is a hollow shell:
-                                # the download handler needs the release ID to
-                                # resolve the links, and the *arr apps read
-                                # the size.
-                                "release_id": job.get("release_id") or None,
-                                "size_bytes": job.get("size_bytes", 0),
-                                "sizeleft_bytes": job.get("sizeleft_bytes", 0),
-                                "links": job.get("links", []),
-                            }
-                        )
-                        item.status = "Queued"  # Reset to queued for retry
-                        download_queue[nzo_id] = item
-            logger.info("Restored %d pending jobs from persistence", len(download_queue))
+        restored = restore_persisted_queue(download_queue, saved_jobs)
+        logger.info("Restored %d pending jobs from persistence", restored)
     except Exception as e:
         logger.warning("Failed to load persisted queue: %s", e)
 

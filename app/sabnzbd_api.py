@@ -231,6 +231,15 @@ def _persist_state() -> None:
     to carry the same stand as the state file: a queue file that is only
     written at the shutdown brings back jobs that were completed or deleted
     in the meantime, once the process dies without a clean shutdown (#1048).
+
+    The state file is written **atomically**: the content goes into a
+    temporary file first, which then replaces the state file in one step
+    (`os.replace`). A plain `write_text` truncates the file before it writes
+    - a crash, a full disk or a killed process in that moment left a
+    truncated JSON file behind. `_load_state()` then found unreadable JSON,
+    logged a warning and started with an **empty** queue: the jobs were lost
+    without a trace (#1089). The same pattern is used by the queue file
+    (`app/persistence.py`) and by the settings file (`app/settings.py`).
     """
     try:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -238,7 +247,9 @@ def _persist_state() -> None:
             "queue": [_serialize_queue_item(item) for item in download_queue.values()],
             "history": [_serialize_history_item(item) for item in download_history.values()],
         }
-        STATE_PATH.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        tmp_path = STATE_PATH.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(STATE_PATH)
     except Exception as exc:
         logger.warning("Failed to persist bridge state: %s", exc)
 

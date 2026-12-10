@@ -291,12 +291,12 @@ The `Dockerfile` rewrites the Debian repositories to **HTTPS** before
 `apt-get update` runs (`sed -i 's|http://deb.debian.org|https://deb.debian.org|g'`
 on `/etc/apt/sources.list` and `/etc/apt/sources.list.d/debian.sources`).
 
-Reason (#850): the ops runner (`ddlnzb-ec2-ops`) cannot reach outbound traffic
-on **port 80** — the TCP connect to `deb.debian.org:80` times out, while port
-443 works. Without the rewrite the build fails at `apt-get update` with exit
-code 100, and with it the whole chain `auto-tag` → `docker-backend` → `release`
-→ `deploy-coolify`: a tag is created, but no release and no deploy to `ddlnzb-dev`
-happen.
+Reason (#850): the Debian repositories are pulled over **HTTPS** — without the
+rewrite the build fails at `apt-get update` with exit code 100, and with it the
+whole chain `auto-tag` → `docker-backend` → `release`: a tag is created, but no
+release and no image on `ddlnzb-dev` happen. **The rule stays even though it is
+no longer technically required** — the hosted runners have full egress; the
+rewrite makes the build independent of any network rule.
 
 ⚠️ **A green `docker-backend` on `main` proves nothing here.** As long as the
 cached layer of the `apt` step is hit, the step never runs at all — the failure
