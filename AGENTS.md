@@ -292,6 +292,19 @@ JDownloader marks such links as offline and does not start the download. The
 package then lives in the linkgrabber and not in the download list — the
 bridge writes that state into the message of the queue entry.
 
+⚠️ **The handover and the monitoring are two different things (#1177).** The
+releases are handed over to JDownloader **one after the other**; the progress
+of a handed-over release is watched **in the background** and does not hold
+up the next handover. Before the change the monitoring blocked the queue for
+up to 30 minutes — the rest of the entries stayed on "Queued" at 0 %.
+
+The package of a release is found by the **identity** that JDownloader
+answered with the `add_links()`, by its **name** and — as the fallback that
+also works with a differing name — by the **links the bridge has added
+itself**. A release that runs in JDownloader therefore does not end as
+"Download timeout" any more; its entry stays visible with the status
+"Downloading". Details in [`app/AGENTS.md`](app/AGENTS.md).
+
 ### Image architectures
 
 The image is **multi-architecture**: its tag (`:latest` or a commit tag like
@@ -365,7 +378,10 @@ live under `/ui/static`. There is no second port.
   `DATA_DIR/queue.json` (with atomic write via `.tmp` + `replace()`). Both
   happen at the same moment — on every change of the queue or the history.
   A queue file that is only written at the shutdown would bring back jobs
-  that were completed or deleted in the meantime (#1048).
+  that were completed or deleted in the meantime (#1048). A **change of the
+  status** of a queue entry counts as a change of the queue; a pure
+  progress tick does not — the monitoring writes the progress every five
+  seconds (#1177).
 - **Both write into `DDLNZB_DATA_DIR`** — the mounted volume. A relative
   state path is resolved against that directory, never against the working
   directory of the process: that is the container root, whose writable layer
@@ -389,8 +405,8 @@ poetry run python -m pytest tests/ -v
 
 ⚠️ `tests/test_smoke.py` is a placeholder (`assert True`). The bridge tests
 **run locally** — the CI job `tests` was removed on 12.11.2026, so the `bridge`
-arm of the `lint` job now only runs `ruff`. The suite has 27 test files with
-210 test cases (as of 10.12.2026). Covered are auth, API
+arm of the `lint` job now only runs `ruff`. The suite has 29 test files with
+221 test cases (as of 11.12.2026). Covered are auth, API
 dispatch, cloud links, queue transitions, state restore, the poll intervals of
 `_monitor_jdownloader` (with a stubbed JDownloader, not against a real
 connection), the payload format (`tests/test_payload.py`: JSON v2, legacy
@@ -399,6 +415,13 @@ format, UUID check of the release ID — see „Payload format") and the web UI
 saving the configuration, reset, protection of secrets) plus the SABnzbd
 compatibility (`tests/test_sabnzbd_compat.py`: `value`/`name=delete`, size as
 numbers, status vocabulary).
+
+Two files came with the decoupling of the handover and the monitoring
+(#1177): `test_handover_und_fortschritt.py` (the queue is served while a
+monitoring runs, one monitoring per entry, the progress moves with a
+differing package name, a running download does not end as "Download
+timeout") and `test_progress_persistenz.py` (a change of the status is
+persisted, a pure progress tick is not).
 
 Four files came with #1175, #1176 and #1177 (the dead JDownloader session): `test_jdownloader_session.py`
 (a call that fails with `TOKEN_INVALID` is repeated once after a reconnect),
