@@ -37,6 +37,16 @@ The lifespan in `main.py` initializes them in a fixed order: health check of the
 
 Add new modes here, do not put them alongside as their own route — otherwise the *arr clients do not understand the endpoint.
 
+### The reported download path is resolved by the *arr app
+
+`mode=get_config` reports `misc.complete_dir = config.DOWNLOAD_DIR`, and the *arr apps build the download path from it: `<complete_dir>/<category dir>/<nzb name>`. That path is resolved **inside the container of the *arr app** — not in the container of the bridge and not in the container of JDownloader.
+
+⚠️ **`DOWNLOAD_DIR` carries two different meanings.** It is the reported path (`sabnzbd_api.py`, `mode=get_config`) **and** the fallback destination folder for JDownloader (`download_handler.py`: `dest_folder = CATEGORY_MAPPING.get(item.category, config.DOWNLOAD_DIR)` — the fallback for a category that is not in the mapping). A path that is valid in the JDownloader container is not necessarily valid in the *arr container, so the two must not be changed as one.
+
+⚠️ **A container-local path is a wrong report.** On the Unraid host the bridge and JDownloader use `/output` while Sonarr sees the same host directory as `/mnt/downloads`. The bridge reported `/output`, Sonarr looked for `/output/TV/<nzb name>` and found nothing — on 11.12.2026 all 46 queue entries stood on `importPending` with "No files found are eligible for import in /output/TV/…" (#1187).
+
+The reported path must be a path that **every** *arr app using this bridge resolves in its own container: the same host directory under the same name.
+
 ### API key check
 
 There are **two** separate checks, both against `config.DDLNZB_API_KEY`:
