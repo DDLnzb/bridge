@@ -269,6 +269,13 @@ or the history. A queue file that is only written at the shutdown brings
 back jobs that were completed or deleted in the meantime — once the
 process dies without a clean shutdown (#1048).
 
+⚠️ **A change of the status is a change of the queue.** `update_progress()`
+persists when the status or the message of the entry changes — a **pure
+progress tick does not**. The monitoring writes the progress every five
+seconds; a full state file on every tick would hammer the data directory
+without adding anything. An interrupted entry would otherwise come back
+with a stale status after a restart.
+
 ⚠️ **A relative path is resolved against `DATA_DIR`, never against the
 working directory of the process.** The working directory in the container
 is `/app` — its writable layer is thrown away with every rollout
@@ -337,7 +344,7 @@ this is exactly the value the *arr apps compute their times from.
 ### Time limits are hardcoded
 
 - Cloud calls: timeout 30s, 3 attempts, exponential backoff
-- JDownloader monitoring: 5s polling active / 300s idle, `max_duration = 30*60` (30 minutes)
+- JDownloader monitoring: 5s polling active / 300s idle, `max_duration = 30*60` (30 minutes) **per window** - the process loop starts the next window for the same entry as long as it is still in the queue
 - Heartbeat: `HEARTBEAT_INTERVAL = 60`, `IDLE_HEARTBEAT_INTERVAL = 300` (without an active download), `MAX_RECONNECT_ATTEMPTS = 3`, backoff `[5, 15, 30]`. The ping runs in the idle case as well - the session of JDownloader dies otherwise unnoticed (#1175)
 
 ### Error handling in the download loop
@@ -450,18 +457,92 @@ login.
 status said "connected" while the session was long dead - the connection
 was there, the session was not.
 
-### The name of the package in JDownloader may differ from the title (#1177)
+### The package of a release is found by identity, by name and by its links (#1177)
 
 JDownloader builds the name of a package from the file names of its links
 and takes over the name of the release only sometimes; it also truncates
 long names. The title of a release carries a suffix in parentheses - `(DDL)`
 for example - that JDownloader drops when it groups the links.
 
-`download_handler.package_matches()` therefore normalizes both names
-(letters and digits only, lower case) and compares them **in both
-directions**. A one-sided substring check missed the package: the download
-ran, but the bridge did not see it and ended the job in a timeout after 30
-minutes.
+The monitoring therefore looks for the package in **three** steps
+(`download_handler._paket_suchen()`, `download_handler._link_stand()`):
+
+| Criterion | Where it comes from | Cost |
+| --- | --- | --- |
+| **Identity** - the UUID that JDownloader answered with the `add_links()` | `_ids_aus_add_links()` | none - no extra call |
+| **Name** - the name of the package | `package_matches()` | none - the package list is polled anyway |
+| **Links** - the URLs the bridge has added itself | `_link_stand()` | one `queryLinks` call |
+
+The identity is the most reliable criterion: it does not depend on any name
+at all. The links are the fallback that also works when JDownloader builds a
+**new** UUID while it moves the package from the linkgrabber into the
+download list - the URLs of the release belong to exactly one download.
+
+The name match stays the cheap way in between. `package_matches()`
+normalizes both names (letters and digits only, lower case) and compares
+them **in both directions**. A one-sided substring check missed the package:
+the download ran, but the bridge did not see it and ended the job in a
+timeout after 30 minutes.
+
+⚠️ **Only UUID-shaped values count as an identity** (`_uuid_ahnlich()`). The
+numeric `id` of a package lives in its **own** id space: the id of a
+linkgrabber package would otherwise match an unrelated package of the
+download list that carries the same number.
+
+⚠️ **The link query answers with the links of the whole device.** It runs
+only while the package was found neither by its identity nor by its name -
+and it is the reason why the progress of such a release moves at all.
+
+### The handover and the monitoring are decoupled (#1177)
+
+The process loop of the download handler does **two** different things:
+
+| Step | Where | Blocks the queue |
+| --- | --- | --- |
+| **Handover** - the links of a release are fetched and given to JDownloader | `_process_download()` | **yes** - the releases go over to JDownloader one after the other |
+| **Monitoring** - the progress of a handed-over release | `_monitor_jdownloader()` as a background task | **no** |
+
+Before the change the monitoring was awaited **inside** the handover: as
+long as one release was watched (up to 30 minutes), no other release got its
+links. The queue stood still, the remaining entries stayed on "Queued" at
+0 %.
+
+The rules:
+
+- The status of the entry leaves `Queued` **before** the handover
+  ("Starting download..." → `Downloading`). The handler only takes entries
+  with the status `Queued` - an entry that stayed `Queued` would be taken up
+  again immediately.
+- **One monitoring per `nzo_id`** (`DownloadHandler._monitoring`). An entry
+  is neither handed over twice nor monitored twice.
+- `stop()` cancels the monitoring tasks. A monitoring that outlives the
+  shutdown would keep a connection to JDownloader open and would write into
+  the queue of a process that is gone.
+
+The monitoring runs in a **window** of 30 minutes. When the window ends,
+the process loop starts a new one for the same entry as long as it is still
+in the queue (`_auftraege`). A download that runs longer than 30 minutes is
+therefore still watched - and still completed.
+
+⚠️ **A window that ends without a confirmed package does not fail the
+entry.** A release that runs in JDownloader must not end as "Download
+timeout" in the history just because the name of the package differs from
+the title of the release. The entry stays in the queue with the status
+`Downloading` and a message that names the state ("Handed over to
+JDownloader - package not confirmed yet"). The *arr apps see that the
+release runs, and they can delete the entry there.
+
+⚠️ **But an entry that was never confirmed at all does end - after a
+bound.** `MAX_UNBESTAETIGTE_FENSTER` (4 windows of 30 minutes, two hours)
+is the limit for an entry that JDownloader has **never** shown: neither as
+a package nor through the links of the bridge. Such an entry is moved to
+the history as failed ("JDownloader never confirmed the package after 120
+minutes - the download did not start") - the links are offline, the
+download will never start, and an entry that stays in the queue forever
+makes the *arr wait for it indefinitely.
+
+A download that **was** seen is never failed this way. It may run for as
+long as it wants.
 
 ### The linkgrabber says why a download did not start (#1177)
 
@@ -471,6 +552,10 @@ download never starts. `jdownloader.get_linkgrabber_packages()` reads that
 state; the monitoring writes it into the message of the queue entry
 ("Collected in JDownloader, not started (0 online, 7 offline)") instead of
 leaving only the timeout 30 minutes later.
+
+The package of the linkgrabber is found by its **identity** first and by its
+name second - the name of a package in the linkgrabber is built from the
+file names of the links as well.
 
 ### The dashboard shows the queue and the history (#1176)
 
@@ -522,6 +607,8 @@ The rule behind it: **a poll error says nothing about the package state.** Until
 
 `matched` is only reset when `get_packages()` was **successful** and the package was no longer contained in it. An error during the fetch must not delete the state. Anyone resetting the flag at the start of every iteration builds exactly the old error in another form — the last known view of the package is then lost at the first poll error.
 
+`matched` means that the download is **visible** — either as a package or through the **links of the bridge** (`_link_stand()`). A release whose package carries a different name is polled every 5 s as well; otherwise its progress would move only every 5 minutes.
+
 ### Division in the progress
 
 `_monitor_jdownloader()` computes `(bytesLoaded / bytesTotal) * 100`. JDownloader reports `bytesTotal: 0` as long as the total size of the package is not known — the value is therefore **normal**, not just an edge case. Without the `if bytes_total > 0` guard a `ZeroDivisionError` arises, which is swallowed by the broad `except Exception` further down in the loop; the handler then waits until the next poll, so with a running download 5s instead of 300s.
@@ -566,6 +653,8 @@ Covered by `tests/`:
 | `test_jdownloader_session.py` | A dead session (`TOKEN_INVALID`) is repaired: the call is repeated once after a reconnect and runs against the **new** device; a wrong password (`AUTH_FAILED`) is not repeated (#1175) |
 | `test_heartbeat_keepalive.py` | The ping runs also without an active download - with the longer idle interval (#1175) |
 | `test_package_match.py` | The name of the package in JDownloader may differ from the title: the match runs in both directions and ignores a name that says nothing (#1177) |
+| `test_handover_und_fortschritt.py` | The handover is not blocked by a running monitoring; one monitoring per entry; the progress moves with a differing package name; a running download does not end as "Download timeout"; `stop()` cancels the monitorings (#1177) |
+| `test_progress_persistenz.py` | A change of the status is persisted, a pure progress tick is not (#1177) |
 | `test_webui_downloads.py` | The dashboard shows the queue and the history with their titles; the reason of a failure is reduced to the type of the error (#1176) |
 | `test_queue_persistence.py` | The queue persistence writes a file with the field names of the dataclass, for both item forms; the restore gets the fields back; the file is written at every change (#1048) |
 | `test_state_location.py` | The state file lies under `DDLNZB_DATA_DIR` and the path is absolute (#1049) |
@@ -573,6 +662,8 @@ Covered by `tests/`:
 | `test_smoke.py` | Placeholder (`assert True`) |
 
 `test_monitor_intervals.py` fills `app.sabnzbd_api.download_queue` **directly** and replaces neither `asyncio.sleep` nor the time source of the handler permanently — see the `fresh_import()` warning in the parent doc. The 30-minute deadline is set via a context manager that replaces `asyncio.get_event_loop()` only during the handler call: a dummy on `loop.time` alone is not enough, because the event loop calls `self.time()` itself and the count would be off by one iteration.
+
+`test_handover_und_fortschritt.py` resolves `app.sabnzbd_api` and `app.download_handler` **per test** (a fixture, not a module-level import): `fresh_import()` removes the modules from `sys.modules` and imports them again — a module bound at import time would then be the old one, with the state path of the working tree. The handler is replaced by a proxy for the `asyncio` module in the same way: its `sleep()` waits at most 50 ms and its `get_event_loop()` carries the decoy clock, so that neither the process loop nor a monitoring window needs minutes of real time.
 
 Still **without** tests: the JDownloader connection against the real
 service. The heartbeat loop itself has a test since #1175 — the loop is

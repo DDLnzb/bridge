@@ -97,6 +97,7 @@ _STATUS_TEXT_MAP = {
     "Sending to JDownloader...": SAB_STATUS_DOWNLOADING,
     "Downloading via JDownloader...": SAB_STATUS_DOWNLOADING,
     "Downloading...": SAB_STATUS_DOWNLOADING,
+    "Handed over to JDownloader - package not confirmed yet": SAB_STATUS_DOWNLOADING,
     "Links ready": SAB_STATUS_COMPLETED,
 }
 
@@ -790,15 +791,28 @@ def update_progress(
     `bytes_loaded`/`bytes_total` come from JDownloader. If they are set, the
     remaining size is the actual remainder; otherwise it is derived from the
     progress (#658).
+
+    ⚠️ **A change of the status or of the message is persisted, a pure
+    progress tick is not.** The monitoring writes the progress every five
+    seconds - a full state file on every tick would hammer the data
+    directory without adding anything. A transition ("Queued" to
+    "Downloading", "Sending to JDownloader..." to "Downloading...") is a
+    change of the queue and belongs into the file: an entry that is
+    interrupted otherwise comes back with a stale status after a restart.
     """
     if nzo_id not in download_queue:
         return
     item = download_queue[nzo_id]
+    vorher_status = item.status
+    vorher_message = item.message
     item.percentage = percentage
     if status:
         item.status = _sab_status(status)
         item.message = status
     _set_sizeleft(item, bytes_loaded=bytes_loaded, bytes_total=bytes_total)
+
+    if item.status != vorher_status or item.message != vorher_message:
+        _persist_state()
 
 
 def set_item_size(item: QueueItem, size_bytes: int) -> None:
