@@ -39,13 +39,17 @@ Add new modes here, do not put them alongside as their own route — otherwise t
 
 ### The reported download path is resolved by the *arr app
 
-`mode=get_config` reports `misc.complete_dir = config.DOWNLOAD_DIR`, and the *arr apps build the download path from it: `<complete_dir>/<category dir>/<nzb name>`. That path is resolved **inside the container of the *arr app** — not in the container of the bridge and not in the container of JDownloader.
+`mode=get_config` reports `misc.complete_dir = config.DOWNLOAD_DIR`, and the *arr apps build the download path from it: `<complete_dir>/<category dir>/<nzb name>`. That path is the path **inside the JDownloader container** — the *arr apps resolve it in their own container, where the same host directory usually has a different name.
+
+⚠️ **The *arr apps need a Remote Path Mapping for this.** On the Unraid host the JDownloader writes to `/output`, while Sonarr sees the same host directory as `/mnt/downloads`. The mapping is the intended mechanism — host `192.168.178.5`, remote path `/output/`, local path `/mnt/downloads/`. **No extra mount is needed**: the mapping translates the container path of the JDownloader into the container path of the *arr app.
+
+⚠️ **A mapping that points at an outdated remote path never fires.** With `remotePath: /downloads/TV/` every completed download stayed in the queue with "No files found are eligible for import in /output/TV/…" while the files were right there — all 46 entries, cleared on 11.12.2026 by correcting the mapping alone (#1187). Whoever changes `DOWNLOAD_DIR` has to change the Remote Path Mapping of every *arr app along with it.
+
+⚠️ **The nesting of the files is not a problem.** Sonarr imports packages whose files sit one level below the package folder, and deeper as well — the 46 queued packages were imported with the mapping fix alone.
 
 ⚠️ **`DOWNLOAD_DIR` carries two different meanings.** It is the reported path (`sabnzbd_api.py`, `mode=get_config`) **and** the fallback destination folder for JDownloader (`download_handler.py`: `dest_folder = CATEGORY_MAPPING.get(item.category, config.DOWNLOAD_DIR)` — the fallback for a category that is not in the mapping). A path that is valid in the JDownloader container is not necessarily valid in the *arr container, so the two must not be changed as one.
 
-⚠️ **A container-local path is a wrong report.** On the Unraid host the bridge and JDownloader use `/output` while Sonarr sees the same host directory as `/mnt/downloads`. The bridge reported `/output`, Sonarr looked for `/output/TV/<nzb name>` and found nothing — on 11.12.2026 all 46 queue entries stood on `importPending` with "No files found are eligible for import in /output/TV/…" (#1187).
-
-The reported path must be a path that **every** *arr app using this bridge resolves in its own container: the same host directory under the same name.
+The reported path must be the path under which JDownloader actually stores the packages — the *arr apps translate it to their own container path with their Remote Path Mapping.
 
 ### API key check
 
