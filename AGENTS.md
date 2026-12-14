@@ -305,6 +305,34 @@ itself**. A release that runs in JDownloader therefore does not end as
 "Download timeout" any more; its entry stays visible with the status
 "Downloading". Details in [`app/AGENTS.md`](app/AGENTS.md).
 
+### `DOWNLOAD_DIR` carries two meanings
+
+`DOWNLOAD_DIR` is used in two places, and they are not the same thing:
+
+| Use | Where | Meaning |
+| --- | --- | --- |
+| **reported** | `sabnzbd_api.py`, `mode=get_config` → `misc.complete_dir` | the path the *arr apps build the download path from (`<complete_dir>/<category dir>/<nzb name>`) — resolved **in the JDownloader container** |
+| **fallback** | `download_handler.py`: `dest_folder = CATEGORY_MAPPING.get(item.category, config.DOWNLOAD_DIR)` | the destination folder of JDownloader for a category that is **not** in the mapping |
+
+A path that is valid in the JDownloader container need not be valid in the *arr
+container — the two meanings must not be changed as one.
+
+The *arr apps translate the reported path with their **Remote Path Mapping**
+(host `192.168.178.5`, remote path `/output/`, local path `/mnt/downloads/`).
+The mapping points at the **reported** path: a remote path that never fires
+leaves every completed download in the queue — with `remotePath: /downloads/TV/`
+all 46 entries waited on 11.12.2026 although the files were right there
+(#1187). **Every** *arr app that uses the bridge needs that mapping — Radarr,
+Sonarr, Lidarr and LazyLibrarian share one bridge client and therefore one
+mapping; a mapping that is only corrected in Sonarr leaves the other three
+apps with the same broken import.
+
+The contract lives in `tests/test_download_dir_contract.py`: the report carries
+exactly `config.DOWNLOAD_DIR` (never a category folder), the two meanings keep
+their places in the source, and the documentation names the mapping for all
+four *arr apps. The user-facing part stands in [`README.md`](README.md), the
+details in [`app/AGENTS.md`](app/AGENTS.md).
+
 ### Image architectures
 
 The image is **multi-architecture**: its tag (`:latest` or a commit tag like
@@ -405,8 +433,8 @@ poetry run python -m pytest tests/ -v
 
 ⚠️ `tests/test_smoke.py` is a placeholder (`assert True`). The bridge tests
 **run locally** — the CI job `tests` was removed on 12.11.2026, so the `bridge`
-arm of the `lint` job now only runs `ruff`. The suite has 29 test files with
-221 test cases (as of 11.12.2026). Covered are auth, API
+arm of the `lint` job now only runs `ruff`. The suite has 30 test files with
+234 test cases (as of 14.12.2026). Covered are auth, API
 dispatch, cloud links, queue transitions, state restore, the poll intervals of
 `_monitor_jdownloader` (with a stubbed JDownloader, not against a real
 connection), the payload format (`tests/test_payload.py`: JSON v2, legacy
@@ -415,6 +443,12 @@ format, UUID check of the release ID — see „Payload format") and the web UI
 saving the configuration, reset, protection of secrets) plus the SABnzbd
 compatibility (`tests/test_sabnzbd_compat.py`: `value`/`name=delete`, size as
 numbers, status vocabulary).
+
+`tests/test_download_dir_contract.py` pins the two meanings of `DOWNLOAD_DIR`
+(#1187): the report of `mode=get_config` carries exactly `config.DOWNLOAD_DIR`
+and never a category folder, both meanings keep their places in the source,
+and the documentation names the Remote Path Mapping for **all four** *arr
+apps — Radarr, Sonarr, Lidarr and LazyLibrarian.
 
 Two files came with the decoupling of the handover and the monitoring
 (#1177): `test_handover_und_fortschritt.py` (the queue is served while a
