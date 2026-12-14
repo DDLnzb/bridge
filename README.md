@@ -198,6 +198,43 @@ to the app API and needs `https://ddlnzb.pages.dev/api/app`.
 The API key in the download client is the **bridge** key, not the portal key —
 the bridge checks it itself before it asks the API.
 
+### 3. Remote Path Mapping — for the import path
+
+`mode=get_config` reports `misc.complete_dir`. That value is the path **inside
+the JDownloader container** (`/output` on the Unraid host) — not the path an
+*arr app sees in its own container.
+
+The *arr apps build the download path from it — `<complete_dir>/<category
+dir>/<nzb name>` — and resolve that path in their own container, where the
+same host directory usually has a different name (`/mnt/downloads`). Every
+*arr app that imports from the bridge therefore needs a **Remote Path
+Mapping**:
+
+| Setting | Value |
+| --- | --- |
+| Host | the host the bridge runs on (e.g. `192.168.178.5`) |
+| Remote Path | `/output/` — the path the bridge reports as `complete_dir` |
+| Local Path | `/mnt/downloads/` — the path the same directory has in the *arr container |
+
+⚠️ **The mapping points at the reported path.** The remote path is the
+`complete_dir` from `mode=get_config` — the JDownloader-side path. The path
+the *arr app sees in its own container is the **local** path of the mapping.
+A mapping with an outdated remote path never fires: the finished download
+stays in the queue with "No files found are eligible for import in …" while
+the files are right there (#1187).
+
+⚠️ **This applies to every *arr app that uses the bridge** — **Radarr**,
+**Sonarr**, **Lidarr** and **LazyLibrarian**. They share one bridge client
+and therefore one mapping. A mapping that is only corrected in Sonarr leaves
+the other three apps with the same broken import.
+
+⚠️ **`DOWNLOAD_DIR` carries two meanings.** It is the reported path (above)
+**and** the fallback destination folder for JDownloader (the folder of a
+category that is not in the category mapping). Both happen to have the same
+value today, but they mean different things: the reported path is resolved in
+the JDownloader container, the fallback names a folder for JDownloader. A
+change to one of them must not silently change the other.
+
 ## Categories
 
 The bridge maps the SABnzbd category onto a JDownloader folder. The name is
