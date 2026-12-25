@@ -69,6 +69,38 @@ Still **without** tests: the JDownloader connection against the real
 service. The heartbeat loop itself has a test since #1175 — the loop is
 staged with a replaced `asyncio.sleep`, the ping is a stub.
 
+## Remote Path Mapping
+
+`mode=get_config` reports `misc.complete_dir` — the path **inside** the
+JDownloader container (on the Unraid host `/output`). It is not the path an
+*arr app sees in its own container.
+
+The *arr apps build the download path from it (`<complete_dir>/<category
+dir>/<nzb name>`) and resolve that path in their own container, where the same
+host directory usually has a different name (`/mnt/downloads`). Every *arr app
+that imports from the bridge therefore needs a **Remote Path Mapping**:
+
+| Setting | Value |
+| --- | --- |
+| Host | the host the bridge runs on (e.g. `192.168.178.5`) |
+| Remote Path | `/output/` — the path the bridge reports as `complete_dir` |
+| Local Path | `/mnt/downloads/` — the path the same directory has in the *arr container |
+
+⚠️ **The mapping points at the reported path.** The remote path is the
+`complete_dir` from `mode=get_config` — the JDownloader-side path. The path
+the *arr app sees in its own container is the **local** path of the mapping.
+A mapping with an outdated remote path never fires: the finished download stays
+in the queue with "No files found are eligible for import in …" while the files
+are right there (#1187).
+
+⚠️ **This applies to every *arr app that uses the bridge** — **Radarr**,
+**Sonarr**, **Lidarr** and **LazyLibrarian**. They share one bridge client and
+therefore one mapping. A mapping that is only corrected in Sonarr leaves the
+other three in `importPending`.
+
+The README carries the same section for the users; this one is the contract for
+the code in this directory.
+
 ## Child DOX Index
 
 No lower bound.
